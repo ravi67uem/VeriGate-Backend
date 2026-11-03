@@ -148,6 +148,10 @@ async function buildZipFromRows(rows, dateStr) {
   const colForwarded = findKey(["forwardednumber", "targetnumber", "targetnum", "dialedno", "forwardto"]) || "forwardednumber";
   const colCaller = findKey(["callerid", "caller", "callernumber", "callernum"]) || "callerid";
   const colCallStart = findKey(["callstart", "calldate", "datetime", "date"]) || null;
+  const colTargetName = findKey(["targetname", "target", "targetnam"]) || null;
+
+  const hasTargetName = Boolean(colTargetName && rows.some((r) => r[colTargetName] !== undefined && r[colTargetName] !== null && String(r[colTargetName]).trim() !== ""));
+  const isDialcsMode = isDialcs || hasTargetName;
 
   const required = [colCamp, colForwarded, colCaller, colBuyer];
   required.forEach((col) => {
@@ -205,6 +209,7 @@ async function buildZipFromRows(rows, dateStr) {
     const txtLines = [];
     const buyerStats = {};
     let totalCallsCampaign = 0;
+    const usedFilenames = new Set();
 
     const uniqueCallerSetCampaign = new Set();
     campRows.forEach((r) => {
@@ -212,21 +217,39 @@ async function buildZipFromRows(rows, dateStr) {
       if (ci) uniqueCallerSetCampaign.add(ci);
     });
 
-    const tfnMap = new Map();
+    const targetGroups = new Map();
     campRows.forEach((r) => {
       const fn = r[colForwarded];
       if (!fn) return;
-      if (!tfnMap.has(fn)) tfnMap.set(fn, []);
-      tfnMap.get(fn).push(r);
+
+      const tn = colTargetName && r[colTargetName] !== undefined && r[colTargetName] !== null
+        ? String(r[colTargetName]).trim()
+        : "";
+
+      // In Dialcs mode (or when target name is present), divide by Target Name and Forwarded Number
+      const groupKey = (isDialcsMode && tn) ? `${tn}___${fn}` : String(fn);
+
+      if (!targetGroups.has(groupKey)) {
+        targetGroups.set(groupKey, {
+          fn,
+          targetName: tn,
+          rows: []
+        });
+      }
+      targetGroups.get(groupKey).rows.push(r);
     });
 
-    for (const [fn, fnRows] of tfnMap.entries()) {
+    for (const [groupKey, group] of targetGroups.entries()) {
+      const { fn, targetName, rows: fnRows } = group;
       const uniqueRows = uniqueRowsByCallerId(fnRows, colCaller);
       const callsCount = uniqueRows.length;
       totalCallsCampaign += callsCount;
       if (callsCount === 0) continue;
 
-      const buyer = buyerFirstWord(uniqueRows[0][colBuyer]);
+      let buyer = buyerFirstWord(uniqueRows[0][colBuyer]);
+      if ((!buyer || buyer === "unknown" || buyer === "0" || buyer.toLowerCase() === "null") && targetName) {
+        buyer = buyerFirstWord(targetName.replace(/\d+$/, "")) || buyerFirstWord(targetName);
+      }
       const fnLast4 = last4Digits(fn) || String(fn);
 
       if (!buyerStats[buyer]) {
@@ -234,9 +257,20 @@ async function buildZipFromRows(rows, dateStr) {
       }
       buyerStats[buyer].tfns.add(fnLast4);
       buyerStats[buyer].calls += callsCount;
-      buyerStats[buyer].tfnLines.push({ fnLast4, callsCount });
+      buyerStats[buyer].tfnLines.push({ fnLast4, targetName, callsCount });
 
-      const excelFilename = `${buyer} ${dateSlug} (${fnLast4}) - ${callsCount} calls - ${campTag}.xlsx`;
+      // File name created as per TargetName (XXX) when targetName is present
+      const namePrefix = targetName || buyer;
+      let excelFilename = `${namePrefix} ${dateSlug} (${fnLast4}) - ${callsCount} calls - ${campTag}.xlsx`;
+      
+      if (usedFilenames.has(excelFilename)) {
+        let counter = 2;
+        while (usedFilenames.has(`${namePrefix} (${counter}) ${dateSlug} (${fnLast4}) - ${callsCount} calls - ${campTag}.xlsx`)) {
+          counter++;
+        }
+        excelFilename = `${namePrefix} (${counter}) ${dateSlug} (${fnLast4}) - ${callsCount} calls - ${campTag}.xlsx`;
+      }
+      usedFilenames.add(excelFilename);
       
       let rowsToExport = uniqueRows;
       if (isRox) {
@@ -263,7 +297,8 @@ async function buildZipFromRows(rows, dateStr) {
     buyerNames.forEach((buyer) => {
       const info = buyerStats[buyer];
       info.tfnLines.forEach((t) => {
-        txtLines.push(`${buyer} ${dateSlug} ${campTag} ${t.fnLast4} ${t.callsCount}`);
+        const lineIdentifier = t.targetName || buyer;
+        txtLines.push(`${lineIdentifier} ${dateSlug} ${campTag} ${t.fnLast4} ${t.callsCount}`);
       });
       txtLines.push("-----------------------------------------");
       txtLines.push(`${buyer} - ${info.tfns.size} tfn - ${info.calls} calls - ${dateSlug} ${weekday}`);
@@ -391,7 +426,7 @@ function normalizeDialcsRows(rows) {
   
   // Check if it's Dialcs format (using relaxed/normalized keys check)
   const keys = Object.keys(rows[0] || {}).map(k => k.trim().toLowerCase().replace(/[\s_./-]+/g, ""));
-  const isDialcs = (keys.includes("talktime") || keys.includes("totaltime")) && 
+  const isDialcs = (keys.includes("targetname") || keys.includes("talktime") || keys.includes("totaltime")) && 
                    (keys.includes("callernumber") || keys.includes("callernum") || keys.includes("callerid") || keys.includes("caller")) && 
                    (keys.includes("targetnumber") || keys.includes("targetnum") || keys.includes("dialedno") || keys.includes("forwardednumber"));
   
@@ -417,8 +452,14 @@ function normalizeDialcsRows(rows) {
         obj["buyername"] = val;
       } else if (cleanH === "campaign" || cleanH === "campname" || cleanH === "campnam" || cleanH === "camp") {
         obj["campname"] = val;
-      } else if (cleanH === "targetnumber" || cleanH === "targetnum" || cleanH === "dialedno" || cleanH === "forwardednumber" || cleanH === "forwardto") {
+      } else if (cleanH === "targetnumber" || cleanH === "targetnum" || cleanH === "forwardednumber" || cleanH === "forwardto") {
         obj["forwardednumber"] = val;
+      } else if (cleanH === "dialedno") {
+        if (!obj["forwardednumber"]) {
+          obj["forwardednumber"] = val;
+        }
+      } else if (cleanH === "targetname" || cleanH === "targetnam" || cleanH === "target") {
+        obj["Target Name"] = val;
       } else if (cleanH === "callernumber" || cleanH === "callernum" || cleanH === "callerid" || cleanH === "caller") {
         obj["callerid"] = val;
       } else if (cleanH === "calldate" || cleanH === "callstart") {
@@ -429,11 +470,20 @@ function normalizeDialcsRows(rows) {
         if (!hasTalkTime) {
           obj["billseconds"] = hmsToSeconds(val);
         }
+      } else if (cleanH === "billseconds" || cleanH === "billsec") {
+        if (obj["billseconds"] === undefined) {
+          obj["billseconds"] = typeof val === "string" && val.includes(":") ? hmsToSeconds(val) : (parseInt(val, 10) || 0);
+        }
       } else {
         // Keep the original key case for other custom columns so they don't get destroyed
         obj[key] = val;
       }
     }
+
+    if ((!obj["buyername"] || obj["buyername"] === "NULL" || obj["buyername"] === "null") && obj["Target Name"]) {
+      obj["buyername"] = buyerFirstWord(obj["Target Name"].replace(/\d+$/, "")) || buyerFirstWord(obj["Target Name"]);
+    }
+
     return obj;
   });
   result.isDialcs = true;
