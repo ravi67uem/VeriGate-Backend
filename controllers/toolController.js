@@ -5,6 +5,12 @@ const { sendEmail } = require("../utils/emailSender"); // Reusing existing util
 const { generateRandomInvoice, generateInvoiceHTML } = require("../utils/invoice");
 const reportUtils = require("../utils/report");
 const { recordTransaction } = require("../utils/transactionHelper");
+const {
+  getEffectiveReportPrice,
+  getReportPricingPayload,
+  updateReportPricing,
+  resetReportPricing
+} = require("../utils/reportPricing");
 
 const generateInvoice = async (req, res) => {
   try {
@@ -116,26 +122,64 @@ const generateInvoice = async (req, res) => {
   }
 };
 
+const getReportPricing = (req, res) => {
+  try {
+    const { reportType } = req.query;
+    const payload = getReportPricingPayload();
+    if (reportType) {
+      const effective = getEffectiveReportPrice(reportType);
+      return res.json({ ...payload, selected: effective });
+    }
+    res.json(payload);
+  } catch (err) {
+    res.status(500).json({ message: "Error fetching report pricing", error: err.message });
+  }
+};
+
+const updateReportPricingHandler = (req, res) => {
+  try {
+    const { defaultPrice, customPrices } = req.body;
+    const parsedDefault = defaultPrice !== undefined ? Number(defaultPrice) : undefined;
+    if (parsedDefault !== undefined && (isNaN(parsedDefault) || parsedDefault < 0)) {
+      return res.status(400).json({ message: "Default price must be a non-negative number" });
+    }
+
+    let parsedCustom = customPrices;
+    if (customPrices && typeof customPrices === "object") {
+      parsedCustom = {};
+      for (const [key, val] of Object.entries(customPrices)) {
+        if (val === "" || val === null || val === undefined) continue;
+        const num = Number(val);
+        if (isNaN(num) || num < 0) {
+          return res.status(400).json({ message: `Invalid price for ${key}` });
+        }
+        parsedCustom[key] = num;
+      }
+    }
+
+    const updated = updateReportPricing({
+      defaultPrice: parsedDefault,
+      customPrices: parsedCustom
+    });
+    res.json({ success: true, message: "Report pricing updated successfully", data: updated });
+  } catch (err) {
+    res.status(500).json({ message: "Error updating report pricing", error: err.message });
+  }
+};
+
+const resetReportPricingHandler = (req, res) => {
+  try {
+    const resetData = resetReportPricing();
+    res.json({ success: true, message: "Report pricing reset to defaults", data: resetData });
+  } catch (err) {
+    res.status(500).json({ message: "Error resetting report pricing", error: err.message });
+  }
+};
+
 const generateReport = async (req, res) => {
   try {
-    const { userId, reportDate } = req.body;
+    const { userId, reportDate, reportType } = req.body;
     if (!req.file || !reportDate) return res.status(400).json({ message: "File and date required" });
-
-    const reportCost = 2;
-    const { data: userData } = await supabase.from("user_limits").select("usdt_balance").eq("id", userId).maybeSingle();
-
-    if (!userData || userData.usdt_balance < reportCost) return res.status(403).json({ message: "Insufficient balance" });
-
-    const newBalance = userData.usdt_balance - reportCost;
-    await supabase.from("user_limits").update({ usdt_balance: newBalance }).eq("id", userId);
-
-    // Log transaction
-    await recordTransaction(
-      userId,
-      "debit",
-      reportCost,
-      `Report Generation: Buyer Report (${reportDate})`
-    );
 
     const workbook = XLSX.read(req.file.buffer, { type: "buffer" });
     const rows = XLSX.utils.sheet_to_json(workbook.Sheets[workbook.SheetNames[0]], { defval: "" });
@@ -144,8 +188,23 @@ const generateReport = async (req, res) => {
 
     // Normalize rows if they are in Voxera, Dialcs or Rox CDR format
     let normalizedRows = reportUtils.normalizeVoxeraRows(rows);
+    const isVoxera = normalizedRows !== rows;
     normalizedRows = reportUtils.normalizeDialcsRows(normalizedRows);
     normalizedRows = reportUtils.normalizeRoxRows(normalizedRows);
+
+    const detectedType = reportType || (
+      normalizedRows.isDialcs ? "dialcs" :
+      normalizedRows.isRox ? "rox" :
+      isVoxera ? "voxera" : "call"
+    );
+
+    const priceInfo = getEffectiveReportPrice(detectedType);
+    const reportCost = priceInfo.cost;
+
+    const { data: userData } = await supabase.from("user_limits").select("usdt_balance").eq("id", userId).maybeSingle();
+
+    if (!userData || userData.usdt_balance < reportCost) return res.status(403).json({ message: "Insufficient balance" });
+
     const zipBuffer = await reportUtils.buildZipFromRows(normalizedRows, reportDate);
     const fileName = `buyer_reports_${Date.now()}.zip`;
 
@@ -153,6 +212,19 @@ const generateReport = async (req, res) => {
 
     const { data: publicData } = supabase.storage.from("reports").getPublicUrl(fileName);
     const downloadUrl = publicData.publicUrl;
+
+    const newBalance = Number((userData.usdt_balance - reportCost).toFixed(6));
+    if (reportCost > 0) {
+      await supabase.from("user_limits").update({ usdt_balance: newBalance }).eq("id", userId);
+
+      // Log transaction
+      await recordTransaction(
+        userId,
+        "debit",
+        reportCost,
+        `Report Generation: Buyer Report (${reportDate})`
+      );
+    }
 
     const { error: insertError } = await supabase.from("report_history").insert([{
       user_id: userId, 
@@ -166,11 +238,18 @@ const generateReport = async (req, res) => {
       return res.json({ 
         message: "✅ Report generated, but history logging failed.", 
         downloadUrl,
+        costUsed: reportCost,
+        remainingBalance: newBalance,
         warning: insertError.message 
       });
     }
 
-    res.json({ message: "✅ Report generated successfully", downloadUrl });
+    res.json({
+      message: "✅ Report generated successfully",
+      downloadUrl,
+      costUsed: reportCost,
+      remainingBalance: newBalance
+    });
   } catch (err) {
     res.status(500).json({ message: "Report generation failed", error: err.message });
   }
@@ -247,6 +326,9 @@ const getReportHistory = async (req, res) => {
 module.exports = {
   generateInvoice,
   generateReport,
+  getReportPricing,
+  updateReportPricingHandler,
+  resetReportPricingHandler,
   deductImageCost,
   serveTool,
   getReportHistory
