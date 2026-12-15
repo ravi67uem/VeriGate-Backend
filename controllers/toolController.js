@@ -7,9 +7,10 @@ const reportUtils = require("../utils/report");
 const { recordTransaction } = require("../utils/transactionHelper");
 const {
   getEffectiveReportPrice,
-  getReportPricingPayload,
-  updateReportPricing,
-  resetReportPricing
+  getEffectiveReportPriceAsync,
+  getReportPricingPayloadAsync,
+  updateReportPricingAsync,
+  resetReportPricingAsync
 } = require("../utils/reportPricing");
 
 const generateInvoice = async (req, res) => {
@@ -122,10 +123,14 @@ const generateInvoice = async (req, res) => {
   }
 };
 
-const getReportPricing = (req, res) => {
+const getReportPricing = async (req, res) => {
   try {
+    res.set("Cache-Control", "no-store, no-cache, must-revalidate, proxy-revalidate");
+    res.set("Pragma", "no-cache");
+    res.set("Expires", "0");
+
     const { reportType } = req.query;
-    const payload = getReportPricingPayload();
+    const payload = await getReportPricingPayloadAsync();
     if (reportType) {
       const effective = getEffectiveReportPrice(reportType);
       return res.json({ ...payload, selected: effective });
@@ -136,7 +141,7 @@ const getReportPricing = (req, res) => {
   }
 };
 
-const updateReportPricingHandler = (req, res) => {
+const updateReportPricingHandler = async (req, res) => {
   try {
     const { defaultPrice, customPrices } = req.body;
     const parsedDefault = defaultPrice !== undefined ? Number(defaultPrice) : undefined;
@@ -157,7 +162,7 @@ const updateReportPricingHandler = (req, res) => {
       }
     }
 
-    const updated = updateReportPricing({
+    const updated = await updateReportPricingAsync({
       defaultPrice: parsedDefault,
       customPrices: parsedCustom
     });
@@ -167,9 +172,9 @@ const updateReportPricingHandler = (req, res) => {
   }
 };
 
-const resetReportPricingHandler = (req, res) => {
+const resetReportPricingHandler = async (req, res) => {
   try {
-    const resetData = resetReportPricing();
+    const resetData = await resetReportPricingAsync();
     res.json({ success: true, message: "Report pricing reset to defaults", data: resetData });
   } catch (err) {
     res.status(500).json({ message: "Error resetting report pricing", error: err.message });
@@ -198,7 +203,7 @@ const generateReport = async (req, res) => {
       isVoxera ? "voxera" : "call"
     );
 
-    const priceInfo = getEffectiveReportPrice(detectedType);
+    const priceInfo = await getEffectiveReportPriceAsync(detectedType);
     const reportCost = priceInfo.cost;
 
     const { data: userData } = await supabase.from("user_limits").select("usdt_balance").eq("id", userId).maybeSingle();

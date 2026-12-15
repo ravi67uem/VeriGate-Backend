@@ -1,8 +1,11 @@
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
+const supabase = require('../config/supabase');
 
 const DEFAULT_REPORT_PRICE = 2;
+const REMOTE_BUCKET = 'reports';
+const REMOTE_CONFIG_PATH = 'config/reportPricing.json';
 
 const REPORT_TYPES = {
     call: {
@@ -35,7 +38,29 @@ let configState = {
     customPrices: {}
 };
 
-function loadConfig() {
+function applyParsedConfig(parsed) {
+    if (!parsed || typeof parsed !== 'object') return false;
+    let changed = false;
+
+    if (typeof parsed.defaultPrice === 'number' && !isNaN(parsed.defaultPrice) && parsed.defaultPrice >= 0) {
+        configState.defaultPrice = parsed.defaultPrice;
+        changed = true;
+    }
+    if (parsed.customPrices && typeof parsed.customPrices === 'object') {
+        const cleaned = {};
+        for (const [key, val] of Object.entries(parsed.customPrices)) {
+            const normalizedKey = normalizeReportType(key);
+            if (normalizedKey && typeof val === 'number' && !isNaN(val) && val >= 0) {
+                cleaned[normalizedKey] = val;
+            }
+        }
+        configState.customPrices = cleaned;
+        changed = true;
+    }
+    return changed;
+}
+
+function loadLocalConfig() {
     try {
         let filePath = null;
         if (fs.existsSync(PRIMARY_CONFIG_PATH)) {
@@ -47,22 +72,16 @@ function loadConfig() {
         if (filePath) {
             const raw = fs.readFileSync(filePath, 'utf8');
             const parsed = JSON.parse(raw);
-            if (parsed && typeof parsed === 'object') {
-                if (typeof parsed.defaultPrice === 'number' && parsed.defaultPrice >= 0) {
-                    configState.defaultPrice = parsed.defaultPrice;
-                }
-                if (parsed.customPrices && typeof parsed.customPrices === 'object') {
-                    configState.customPrices = { ...parsed.customPrices };
-                }
+            if (applyParsedConfig(parsed)) {
                 console.log(`[ReportPricing] Loaded config from ${filePath}`);
             }
         }
     } catch (err) {
-        console.warn('[ReportPricing] Failed to load config file, using defaults:', err.message);
+        console.warn('[ReportPricing] Failed to load local config file, using defaults:', err.message);
     }
 }
 
-function saveConfig() {
+function saveLocalConfig() {
     const payload = JSON.stringify(configState, null, 2);
     try {
         const configDir = path.dirname(PRIMARY_CONFIG_PATH);
@@ -83,7 +102,62 @@ function saveConfig() {
     }
 }
 
-loadConfig();
+async function syncFromRemote() {
+    if (!process.env.SUPABASE_KEY || !supabase?.storage) return false;
+    try {
+        const { data: signedData, error: signErr } = await supabase.storage
+            .from(REMOTE_BUCKET)
+            .createSignedUrl(REMOTE_CONFIG_PATH, 60);
+
+        if (signErr || !signedData?.signedUrl) {
+            return false;
+        }
+
+        const sep = signedData.signedUrl.includes('?') ? '&' : '?';
+        const res = await fetch(`${signedData.signedUrl}${sep}_t=${Date.now()}`, {
+            cache: 'no-store',
+            headers: { 'Cache-Control': 'no-cache' }
+        });
+        if (!res.ok) {
+            return false;
+        }
+
+        const parsed = await res.json();
+        if (applyParsedConfig(parsed)) {
+            saveLocalConfig();
+            return true;
+        }
+        return false;
+    } catch (err) {
+        console.warn('[ReportPricing] Remote sync skipped/failed:', err.message);
+        return false;
+    }
+}
+
+async function saveRemoteConfig() {
+    if (!process.env.SUPABASE_KEY || !supabase?.storage) return false;
+    try {
+        const payload = JSON.stringify(configState, null, 2);
+        const { error } = await supabase.storage
+            .from(REMOTE_BUCKET)
+            .upload(REMOTE_CONFIG_PATH, Buffer.from(payload, 'utf8'), {
+                contentType: 'application/json',
+                cacheControl: '0',
+                upsert: true
+            });
+
+        if (error) {
+            console.warn('[ReportPricing] Remote save failed:', error.message);
+            return false;
+        }
+        return true;
+    } catch (err) {
+        console.warn('[ReportPricing] Remote save exception:', err.message);
+        return false;
+    }
+}
+
+loadLocalConfig();
 
 function normalizeReportType(reportType) {
     if (!reportType) return null;
@@ -113,6 +187,11 @@ function getEffectiveReportPrice(reportType) {
     };
 }
 
+async function getEffectiveReportPriceAsync(reportType) {
+    await syncFromRemote();
+    return getEffectiveReportPrice(reportType);
+}
+
 function getReportPricingPayload() {
     const reports = Object.values(REPORT_TYPES).map((meta) => {
         const customPrice = typeof configState.customPrices[meta.key] === 'number'
@@ -140,7 +219,12 @@ function getReportPricingPayload() {
     };
 }
 
-function updateReportPricing({ defaultPrice, customPrices }) {
+async function getReportPricingPayloadAsync() {
+    await syncFromRemote();
+    return getReportPricingPayload();
+}
+
+function applyPricingUpdate({ defaultPrice, customPrices }) {
     if (typeof defaultPrice === 'number' && !isNaN(defaultPrice) && defaultPrice >= 0) {
         configState.defaultPrice = Number(defaultPrice.toFixed(4));
     }
@@ -156,14 +240,32 @@ function updateReportPricing({ defaultPrice, customPrices }) {
         configState.customPrices = cleanedCustom;
     }
 
-    saveConfig();
+    saveLocalConfig();
+}
+
+function updateReportPricing(params) {
+    applyPricingUpdate(params);
+    return getReportPricingPayload();
+}
+
+async function updateReportPricingAsync(params) {
+    applyPricingUpdate(params);
+    await saveRemoteConfig();
     return getReportPricingPayload();
 }
 
 function resetReportPricing() {
     configState.defaultPrice = DEFAULT_REPORT_PRICE;
     configState.customPrices = {};
-    saveConfig();
+    saveLocalConfig();
+    return getReportPricingPayload();
+}
+
+async function resetReportPricingAsync() {
+    configState.defaultPrice = DEFAULT_REPORT_PRICE;
+    configState.customPrices = {};
+    saveLocalConfig();
+    await saveRemoteConfig();
     return getReportPricingPayload();
 }
 
@@ -172,7 +274,11 @@ module.exports = {
     REPORT_TYPES,
     normalizeReportType,
     getEffectiveReportPrice,
+    getEffectiveReportPriceAsync,
     getReportPricingPayload,
+    getReportPricingPayloadAsync,
     updateReportPricing,
-    resetReportPricing
+    updateReportPricingAsync,
+    resetReportPricing,
+    resetReportPricingAsync
 };
